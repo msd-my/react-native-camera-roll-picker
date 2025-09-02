@@ -1,17 +1,20 @@
-import React, { Component } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from "react";
 import {
   Platform,
   StyleSheet,
   View,
   Text,
-  FlatList,
   ActivityIndicator,
   RefreshControl,
-} from 'react-native';
-import CameraRoll from "@react-native-community/cameraroll";
-import PropTypes from 'prop-types';
-
-import ImageItem from './ImageItem';
+  AppState,
+} from "react-native";
+import {
+  CameraRoll,
+  cameraRollEventEmitter,
+} from "@react-native-camera-roll/camera-roll";
+import PropTypes from "prop-types";
+import ImageItem from "./ImageItem";
+import { FlashList } from "@shopify/flash-list";
 
 const styles = StyleSheet.create({
   wrapper: {
@@ -19,328 +22,417 @@ const styles = StyleSheet.create({
   },
   loader: {
     flexGrow: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  spinner: {
+    marginVertical: 10,
   },
 });
 
+function CameraRollPicker(props) {
+  const {
+    initialNumToRender,
+    imageMargin,
+    backgroundColor,
+    emptyText,
+    emptyTextStyle,
+    loader,
+    imagesPerRow,
+    ImageIcon,
+    groupTypes,
+    maximum,
+    maximumErrorHandler,
+    assetType,
+    selectSingleItem,
+    containerWidth,
+    callback,
+    selected: selectedProp,
+    selectedMarker,
+    VideoMarker,
+    emptyText: emptyTextProp,
+  } = props;
 
-class CameraRollPicker extends Component {
-  constructor(props) {
-    super(props);
+  const [images, setImages] = useState([]);
+  const [selected, setSelected] = useState(selectedProp || []);
+  const [lastCursor, setLastCursor] = useState(null);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [noMore, setNoMore] = useState(false);
+  const [data, setData] = useState([]);
+  const [loading, setLoading] = useState(false);
 
-    this.state = {
-      images: [],
-      selected: props.selected,
-      lastCursor: null,
-      initialLoading: true,
-      loadingMore: false,
-      noMore: false,
-      data: [],
-      loading: false,
-    };
+  const subscriptionRef = useRef(null);
 
-    this.renderFooterSpinner = this.renderFooterSpinner.bind(this);
-    this.onEndReached = this.onEndReached.bind(this);
-    this.selectImage = this.selectImage.bind(this);
-    this.renderImage = this.renderImage.bind(this);
-    this._handleScroll = this._handleScroll.bind(this);
-  }
-
-  componentWillMount() {
-    this.fetch();
-    if (this.subscription) this.subscription.remove();
-    if (parseInt(Platform.Version, 10) > 14) {
-      this.subscription = cameraRollEventEmitter.addListener('onLibrarySelectionChange', (_event) => {
-        this.fetch();
-      });
-    }
-  }
-
-  componentWillUnmount() {
-    if (this.subscription && parseInt(Platform.Version, 10) > 14) this.subscription.remove();
-  }
-
-  onEndReached() {
-    if (!this.state.noMore) {
-      this.fetch();
-    }
-  }
-
-  appendImages(data, operation) {
-    const { images } = this.state;
-    const assets = data.edges;
-    const newState = {
-      loadingMore: false,
-      initialLoading: false,
-    };
-
-
-
-    if (!data.page_info.has_next_page) {
-      newState.noMore = true;
-    }
-    
-    if(operation === 'refresh') {
-      if (!data.page_info.has_next_page) {
-        newState.noMore = true;
-      } else {
-        newState.noMore = false;
+  // Helper to sort assets
+  const sortAssets = (assets, sortBy) => {
+    if (!Array.isArray(assets)) return assets;
+    return assets.slice().sort((a, b) => {
+      const nodeA = a.node;
+      const nodeB = b.node;
+      let dateA = 0;
+      let dateB = 0;
+      if (sortBy === "modification_date") {
+        dateA = nodeA?.modificationTimestamp
+          ? Number(nodeA.modificationTimestamp)
+          : 0;
+        dateB = nodeB?.modificationTimestamp
+          ? Number(nodeB.modificationTimestamp)
+          : 0;
+      } else if (sortBy === "creation_date") {
+        dateA = nodeA?.timestamp ? Number(nodeA.timestamp) : 0;
+        dateB = nodeB?.timestamp ? Number(nodeB.timestamp) : 0;
       }
-    }
+      return dateB - dateA;
+    });
+  };
 
-    if (assets.length > 0) {
-      newState.lastCursor = data.page_info.end_cursor;
-      newState.images = operation == 'refresh' ? [].concat(assets) :images.concat(assets);
-      newState.data = newState.images;
-    }
+  // Helper to append images
+  const appendImages = useCallback(
+    (data, operation) => {
+      const assets = data.edges;
+      let newImages = images;
+      let newNoMore = noMore;
+      let newLastCursor = lastCursor;
+      // Sort assets based on sort_by
+      const sortBy = props.sort_by || "modification_date";
+      const sortedAssets = sortAssets(assets, sortBy);
 
-    this.setState(newState);
-  }
+      if (!data.page_info.has_next_page || assets.length <= 1) {
+        newNoMore = true;
+      }
 
-  fetch() {
-    if (!this.state.loadingMore) {
-      this.setState({ loadingMore: true }, () => { this.doFetch(); });
-    }
-  }
+      if (operation === "refresh") {
+        newNoMore = !data.page_info.has_next_page ? true : false;
+        newImages = [].concat(sortedAssets);
+      } else if (assets.length > 0) {
+        newLastCursor = data.page_info.end_cursor;
+        newImages = images.concat(sortedAssets);
+      }
 
-  doFetch() {
-    const { first = 10, groupTypes, assetType, mimeTypes, sort_by = '' } = this.props;
+      setLastCursor(newLastCursor);
+      setImages(newImages);
+      setData(newImages);
+      setLoadingMore(false);
+      setInitialLoading(false);
+      setNoMore(newNoMore);
+    },
+    [images, lastCursor, noMore, props.sort_by]
+  );
 
+  // Fetch images
+  const doFetch = useCallback(() => {
+    const {
+      first = 10,
+      groupTypes,
+      assetType,
+      mimeTypes,
+      sort_by = "",
+      selectedAlbum,
+    } = props;
     const fetchParams = {
       first,
       groupTypes,
       assetType,
       mimeTypes,
-      ...{sort_by}
+      ...{ sort_by },
     };
-    if (Platform.OS === 'android') {
-      // not supported in android
+    if (selectedAlbum && selectedAlbum !== "Albums") {
+      fetchParams.groupName = selectedAlbum;
+      fetchParams.groupTypes = "Album";
+    }
+    if (Platform.OS === "android") {
       delete fetchParams.groupTypes;
     }
-
-    if (this.state.lastCursor) {
-      fetchParams.after = this.state.lastCursor;
+    if (lastCursor) {
+      fetchParams.after = lastCursor;
     }
+    fetchParams.include = ["filename", "fileSize", "imageSize"];
 
-    fetchParams.include = ['filename', 'fileSize', 'location']
+    CameraRoll.getPhotos(fetchParams).then(
+      (data) => {
+        if (assetType === "Videos" && Platform.OS === "ios") {
+          const filteredVideoArray = data.edges.filter(
+            (x) => x.node.type === "video"
+          );
+          if (filteredVideoArray.length === 1) {
+            data.page_info.has_next_page = false;
+          }
+          appendImages({ ...data, edges: filteredVideoArray }, "");
+        } else {
+          appendImages(data, "");
+        }
+      },
+      (e) => console.log(e)
+    );
+  }, [appendImages, lastCursor, props]);
 
-    CameraRoll.getPhotos(fetchParams)
-      .then(data => {
-        return this.appendImages(data, '');
-      }, e => console.log(e));
-  }
+  // Initial fetch and subscription
+  useEffect(() => {
+    setInitialLoading(true);
+    doFetch();
 
-  _refreshControl(fetchParams) {
-    this.setState({
-      loading: true
-    })
-    if (Platform.OS === 'android') {
-      // not supported in android
-      delete fetchParams.groupTypes;
+    if (subscriptionRef.current) subscriptionRef.current.remove();
+    if (parseInt(Platform.Version, 10) > 14) {
+      subscriptionRef.current = cameraRollEventEmitter.addListener(
+        "onLibrarySelectionChange",
+        (_event) => {
+          doFetch();
+        }
+      );
     }
-    fetchParams.include = ['filename', 'fileSize', 'location']
-    CameraRoll.getPhotos(fetchParams)
-      .then(data => {
-        this.setState({
-          loading: false
-        })
-        return this.appendImages(data, 'refresh');
-      }, e => console.log(e));
-  }
-  
-  reset () {
-    this.setState({
-      selected: [],
-    });
-  }
+    return () => {
+      if (subscriptionRef.current && parseInt(Platform.Version, 10) > 14)
+        subscriptionRef.current.remove();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.selectedAlbum]);
 
-  selectImage(image) {
-    const { selected, images } = this.state;
-    const {
-      callback,
-      maximumErrorHandler,
-      maximum,
-    } = this.props;
-
-    const isDeSelected = this.deSelectImage(image.image);
-    if (isDeSelected) return false;
-
-    if (selected.length >= maximum) {
-      if (maximumErrorHandler)
-        maximumErrorHandler();
-      return;
-    }
-    const newSelected = [...selected, {
-      height: image.image.height,
-      uri: image.image.uri,
-      width: image.image.width,
-      type: image.type,
-      playableDuration: image.image.playableDuration,
-      name: image.image.filename,
-      fileSize: image.image.fileSize,
-      exif: 'location' in image ? image.location: null
-    }];
-
-    this.setState({
-      selected: newSelected,
-      data: images,
-    });
-
-    callback(newSelected, image);
-  }
-
-  deSelectImage(media) {
-    const {onMediaDeselected, callback} = this.props;
-    const {selected, images} = this.state;
-
-
-    const isAlreadySelected = selected.find(item => item.uri === media.uri);
-    if (isAlreadySelected) {
-      // remove from array
-      const newSelected = selected.filter(item => item.uri !== media.uri);
-
-      this.setState({
-        selected: newSelected,
-        data: images,
-      });
-
-      if (onMediaDeselected) {
-        onMediaDeselected(media)
-      } else {
-        // support old system
-        callback(newSelected, media);
+  useEffect(() => {
+    const subscription = AppState.addEventListener(
+      "change",
+      async (nextAppState) => {
+        if (nextAppState === "active") {
+          doFetch();
+        }
       }
-      return true;
+    );
+
+    return () => {
+      subscription.remove();
+    };
+  }, [props.selectedAlbum]);
+
+  // Handle prop change for selected
+  useEffect(() => {
+    setSelected(selectedProp || []);
+  }, [selectedProp]);
+
+  // End reached handler
+  const onEndReached = useCallback(() => {
+    if (!noMore) {
+      setLoadingMore(true);
+      doFetch();
     }
+  }, [noMore, doFetch]);
 
-    return false; // wasn't selected
-  }
+  // Refresh control handler
+  const _refreshControl = useCallback(
+    (fetchParams) => {
+      setLoading(true);
+      if (Platform.OS === "android") {
+        delete fetchParams.groupTypes;
+      }
+      try {
+        fetchParams.include = ["filename", "fileSize", "imageSize"];
+        if (props.selectedAlbum && props.selectedAlbum !== "Albums") {
+          fetchParams.groupName = props.selectedAlbum;
+          fetchParams.groupTypes = "Album";
+        } else {
+          delete fetchParams.groupName;
+          delete fetchParams.groupTypes;
+        }
+      } catch (error) {
+        console.log("Error in RN camera roll picker", error);
+      }
+      CameraRoll.getPhotos(fetchParams).then(
+        (data) => {
+          setLoading(false);
+          appendImages(data, "refresh");
+        },
+        (e) => console.log(e)
+      );
+    },
+    [appendImages, props.selectedAlbum]
+  );
 
-  renderImage(item) {
-    const { selected } = this.state;
-    const {
+  // Select image
+  const selectImage = useCallback(
+    (image) => {
+      const isDeSelected = deSelectImage(image.image);
+      if (isDeSelected) return false;
+
+      if (selected.length >= maximum) {
+        if (maximumErrorHandler) maximumErrorHandler();
+        return;
+      }
+      const newSelected = [
+        ...selected,
+        {
+          height: image.image.height,
+          uri: image.image.uri,
+          width: image.image.width,
+          type: image.type,
+          playableDuration: image.image.playableDuration,
+          name: image.image.filename,
+          fileSize: image.image.fileSize,
+          exif: "location" in image ? image.location : null,
+        },
+      ];
+
+      setSelected(newSelected);
+      setData(images);
+
+      callback(newSelected, image);
+    },
+    [selected, maximum, maximumErrorHandler, callback, images]
+  );
+
+  // Deselect image
+  const deSelectImage = useCallback(
+    (media) => {
+      const isAlreadySelected = selected.find((item) => item.uri === media.uri);
+      if (isAlreadySelected) {
+        const newSelected = selected.filter((item) => item.uri !== media.uri);
+        setSelected(newSelected);
+        setData(images);
+
+        if (props.onMediaDeselected) {
+          props.onMediaDeselected(media);
+        } else {
+          callback(newSelected, media);
+        }
+        return true;
+      }
+      return false;
+    },
+    [selected, images, callback, props.onMediaDeselected]
+  );
+
+  // Render image
+  const renderImage = useCallback(
+    (item) => {
+      const isSelected =
+        selected.find((i) => i.uri === item.node.image.uri) !== undefined;
+
+      return (
+        <ImageItem
+          key={item.node.image.uri}
+          uri={item.node.image.uri}
+          item={item}
+          selected={isSelected}
+          imageMargin={imageMargin}
+          selectedMarker={selectedMarker}
+          VideoMarker={VideoMarker}
+          imagesPerRow={imagesPerRow}
+          containerWidth={containerWidth}
+          onClick={selectImage}
+          isDisabled={props.isDisabled}
+        />
+      );
+    },
+    [
+      selected,
       imageMargin,
       selectedMarker,
+      VideoMarker,
       imagesPerRow,
       containerWidth,
-      VideoMarker,
-    } = this.props;
+      selectImage,
+      props.isDisabled,
+    ]
+  );
 
-    const { uri } = item.node.image;
-    const isSelected = selected.find(i => i.uri === item.node.image.uri) !== undefined;
-
-    return (
-      <ImageItem
-        key={uri}
-        uri={item.node.image.uri}
-        item={item}
-        selected={isSelected}
-        imageMargin={imageMargin}
-        selectedMarker={selectedMarker}
-        VideoMarker={VideoMarker}
-        imagesPerRow={imagesPerRow}
-        containerWidth={containerWidth}
-        onClick={this.selectImage}
-      />
-    );
-  }
-
-  renderFooterSpinner() {
-    if (!this.state.noMore) {
+  // Footer spinner
+  const renderFooterSpinner = useCallback(() => {
+    if (!noMore) {
       return <ActivityIndicator style={styles.spinner} />;
     }
     return null;
-  }
+  }, [noMore]);
 
-  _handleScroll (event) {
-    if(event.nativeEvent.contentOffset.y < 5) {
-      this.props.topBarNotifier && this.props.topBarNotifier({yOffset: event.nativeEvent.contentOffset.y })
-    }   
-  }
+  // Handle scroll
+  const _handleScroll = useCallback(
+    (event) => {
+      props.topBarNotifier && props.topBarNotifier(true);
+    },
+    [props.topBarNotifier]
+  );
 
-  render() {
-    const {
-      initialNumToRender,
-      imageMargin,
-      backgroundColor,
-      emptyText,
-      emptyTextStyle,
-      loader,
-      imagesPerRow,
-    } = this.props;
-
-    if (this.state.initialLoading) {
-      return (
-        <View style={[styles.loader, { backgroundColor }]}>
-          { loader || <ActivityIndicator /> }
-        </View>
-      );
-    }
-
-    const flatListOrEmptyText = this.state.data.length > 0 ? (
-      <FlatList
-        style={{ flex: 1 }}
-        onScroll={this._handleScroll}
-        ListFooterComponent={this.renderFooterSpinner}
-        onEndReached={this.onEndReached}
-        renderItem={({ item }) => this.renderImage(item)}
-        keyExtractor={item => item.node.image.uri}
-        data={this.state.data}
-        numColumns={imagesPerRow}
-        extraData={this.state.selected}
-        onEndReachedThreshold={0.7}
-        windowSize={9}
-        maxToRenderPerBatch={9}
-        initialNumToRender={initialNumToRender}
-        removeClippedSubviews={Platform.OS === 'android'}
-        updateCellsBatchingPeriod={10}
-        refreshControl={<RefreshControl
-          refreshing={this.state.loading}
-          onRefresh={()=> {
-            const {first = 10, groupTypes, assetType, mimeTypes, sort_by} = this.props;
-            this._refreshControl({
-              assetType, 
-              first, 
-              mimeTypes,
-              groupTypes,
-              sort_by
-            })
-          }}
-        />}
-      />
-    ) : (
-      <Text style={[{ textAlign: 'center' }, emptyTextStyle]}>{emptyText}</Text>
-    );
-
+  if (initialLoading) {
     return (
-      <View
-        style={[styles.wrapper, { padding: imageMargin, paddingRight: 0, backgroundColor }]}
-      >
-        {flatListOrEmptyText}
+      <View style={[styles.loader, { backgroundColor }]}>
+        {loader || <ActivityIndicator />}
       </View>
     );
   }
+
+  return (
+    <View
+      style={[
+        styles.wrapper,
+        { padding: imageMargin, paddingRight: 0, backgroundColor },
+        data.length <= 0 && {
+          alignItems: "center",
+          justifyContent: "center",
+        },
+      ]}
+    >
+      {data.length > 0 ? (
+        <FlashList
+          onTouchMove={_handleScroll}
+          ListFooterComponent={renderFooterSpinner}
+          onEndReached={onEndReached}
+          renderItem={({ item }) => renderImage(item)}
+          keyExtractor={(item, index) => `${item.node.image.uri}_${index}`}
+          data={data}
+          numColumns={imagesPerRow}
+          estimatedItemSize={148}
+          extraData={selected}
+          onEndReachedThreshold={0.7}
+          windowSize={9}
+          maxToRenderPerBatch={9}
+          initialNumToRender={initialNumToRender}
+          removeClippedSubviews={Platform.OS === "android"}
+          updateCellsBatchingPeriod={10}
+          refreshControl={
+            <RefreshControl
+              refreshing={loading}
+              onRefresh={() => {
+                const {
+                  first = 10,
+                  groupTypes,
+                  assetType,
+                  mimeTypes,
+                  sort_by,
+                } = props;
+                _refreshControl({
+                  assetType,
+                  first,
+                  mimeTypes,
+                  groupTypes,
+                  sort_by,
+                });
+              }}
+            />
+          }
+        />
+      ) : (
+        <>
+          <ImageIcon />
+          <Text style={[{ textAlign: "center" }, emptyTextStyle]}>
+            {emptyTextProp}
+          </Text>
+        </>
+      )}
+    </View>
+  );
 }
 
 CameraRollPicker.propTypes = {
   initialNumToRender: PropTypes.number,
   groupTypes: PropTypes.oneOf([
-    'Album',
-    'All',
-    'Event',
-    'Faces',
-    'Library',
-    'PhotoStream',
-    'SavedPhotos',
+    "Album",
+    "All",
+    "Event",
+    "Faces",
+    "Library",
+    "PhotoStream",
+    "SavedPhotos",
   ]),
   maximum: PropTypes.number,
   maximumErrorHandler: PropTypes.func,
-  assetType: PropTypes.oneOf([
-    'Photos',
-    'Videos',
-    'All',
-  ]),
+  assetType: PropTypes.oneOf(["Photos", "Videos", "All"]),
   selectSingleItem: PropTypes.bool,
   imagesPerRow: PropTypes.number,
   imageMargin: PropTypes.number,
@@ -351,26 +443,26 @@ CameraRollPicker.propTypes = {
   VideoMarker: PropTypes.element,
   backgroundColor: PropTypes.string,
   emptyText: PropTypes.string,
-  // emptyTextStyle: Text.propTypes.style,
+  emptyTextStyle: PropTypes.oneOfType([PropTypes.object, PropTypes.array]),
   loader: PropTypes.node,
 };
 
 CameraRollPicker.defaultProps = {
   initialNumToRender: 5,
-  groupTypes: 'SavedPhotos',
+  groupTypes: "SavedPhotos",
   maximum: 15,
   imagesPerRow: 3,
   imageMargin: 5,
   selectSingleItem: false,
-  assetType: 'Photos',
-  backgroundColor: 'white',
+  assetType: "Photos",
+  backgroundColor: "white",
   selected: [],
   callback(selectedImages, currentImage) {
     console.log(currentImage);
     console.log(selectedImages);
   },
   maximumErrorHandler() {},
-  emptyText: 'No photos.',
+  emptyText: "No photos.",
 };
 
 export default CameraRollPicker;
