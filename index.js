@@ -6,6 +6,7 @@ import {
   Text,
   ActivityIndicator,
   RefreshControl,
+  AppState,
 } from "react-native";
 import {
   CameraRoll,
@@ -63,6 +64,29 @@ function CameraRollPicker(props) {
 
   const subscriptionRef = useRef(null);
 
+  // Helper to sort assets
+  const sortAssets = (assets, sortBy) => {
+    if (!Array.isArray(assets)) return assets;
+    return assets.slice().sort((a, b) => {
+      const nodeA = a.node;
+      const nodeB = b.node;
+      let dateA = 0;
+      let dateB = 0;
+      if (sortBy === "modification_date") {
+        dateA = nodeA?.modificationTimestamp
+          ? Number(nodeA.modificationTimestamp)
+          : 0;
+        dateB = nodeB?.modificationTimestamp
+          ? Number(nodeB.modificationTimestamp)
+          : 0;
+      } else if (sortBy === "creation_date") {
+        dateA = nodeA?.timestamp ? Number(nodeA.timestamp) : 0;
+        dateB = nodeB?.timestamp ? Number(nodeB.timestamp) : 0;
+      }
+      return dateB - dateA;
+    });
+  };
+
   // Helper to append images
   const appendImages = useCallback(
     (data, operation) => {
@@ -70,6 +94,9 @@ function CameraRollPicker(props) {
       let newImages = images;
       let newNoMore = noMore;
       let newLastCursor = lastCursor;
+      // Sort assets based on sort_by
+      const sortBy = props.sort_by || "modification_date";
+      const sortedAssets = sortAssets(assets, sortBy);
 
       if (!data.page_info.has_next_page || assets.length <= 1) {
         newNoMore = true;
@@ -77,10 +104,10 @@ function CameraRollPicker(props) {
 
       if (operation === "refresh") {
         newNoMore = !data.page_info.has_next_page ? true : false;
-        newImages = [].concat(assets);
+        newImages = [].concat(sortedAssets);
       } else if (assets.length > 0) {
         newLastCursor = data.page_info.end_cursor;
-        newImages = images.concat(assets);
+        newImages = images.concat(sortedAssets);
       }
 
       setLastCursor(newLastCursor);
@@ -90,7 +117,7 @@ function CameraRollPicker(props) {
       setInitialLoading(false);
       setNoMore(newNoMore);
     },
-    [images, lastCursor, noMore]
+    [images, lastCursor, noMore, props.sort_by]
   );
 
   // Fetch images
@@ -159,6 +186,21 @@ function CameraRollPicker(props) {
         subscriptionRef.current.remove();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.selectedAlbum]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener(
+      "change",
+      async (nextAppState) => {
+        if (nextAppState === "active") {
+          doFetch();
+        }
+      }
+    );
+
+    return () => {
+      subscription.remove();
+    };
   }, [props.selectedAlbum]);
 
   // Handle prop change for selected
@@ -328,14 +370,14 @@ function CameraRollPicker(props) {
     >
       {data.length > 0 ? (
         <FlashList
-          contentContainerStyle={{ flex: 1 }}
           onTouchMove={_handleScroll}
           ListFooterComponent={renderFooterSpinner}
           onEndReached={onEndReached}
           renderItem={({ item }) => renderImage(item)}
-          keyExtractor={(item) => item.node.image.uri}
+          keyExtractor={(item, index) => `${item.node.image.uri}_${index}`}
           data={data}
           numColumns={imagesPerRow}
+          estimatedItemSize={148}
           extraData={selected}
           onEndReachedThreshold={0.7}
           windowSize={9}
